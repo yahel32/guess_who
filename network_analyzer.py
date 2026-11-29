@@ -12,7 +12,8 @@ class AnalyzeNetwork:
         self.devices = []
         self.by_ip = {}
         self.by_mac = {}
-        self.extraction = rdpcap(pcap_path)
+        self.os = {}
+        self.frames = rdpcap(pcap_path)
         for frame in rdpcap(pcap_path):
             if Ether in frame:
                 for mac in (frame[Ether].src, frame[Ether].dst):
@@ -24,8 +25,24 @@ class AnalyzeNetwork:
                 self.upsert(ip=frame[ARP].psrc, mac=frame[ARP].hwsrc)
                 if frame[ARP].op == 2:
                     self.upsert(ip=frame[ARP].pdst, mac=frame[ARP].hwdst)
-
         self.resolve_vendors()
+
+        self.resolve_pings()
+
+    def resolve_pings(self):
+        for dev in self.devices:
+            self.os[str(dev)] = {"Windows", "Linux", "MacOS"}
+        for frame in self.frames:
+            if ICMP in frame:
+                dev = str(self.by_ip[frame[IP].src])
+                if frame[IP].ttl == 128:
+                    self.os[dev] = {"Windows"}
+                elif frame[IP].ttl == 64:
+                    self.os[dev].discard("Windows")
+                if frame[IP].flags.DF == 1:
+                    self.os[dev] = {"Linux"}
+                elif frame[IP].flags.DF == 0:
+                    self.os[dev].discard("Linux")
 
     def upsert(self, ip=None, mac=None):
         """
@@ -92,13 +109,17 @@ class AnalyzeNetwork:
     def get_info(self):
         """returns a list of dicts with information about every
         device in the pcap"""
-        return list(self.devices)
+        return [(dev, self.os[str(dev)]) for dev in self.devices]
+
+    def guess_os(self, device_info):
+        """returns assumed operating system of a device"""
+        return self.os(str(device_info))
 
     def __repr__(self):
         return f"AnalyzeNetwork(devices={len(self.devices)})"
 
     def __str__(self):
         return "\n".join(
-            f"IP: {d['IP']:<15} | MAC: {d['MAC']:<17} | Vendor: {d['VENDOR']}"
+            f"IP: {d['IP']:<15} | MAC: {d['MAC']:<17} | Vendor: {d['VENDOR']} | OS: {self.os[str(d)]}"
             for d in self.devices
         )
