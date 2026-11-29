@@ -2,6 +2,18 @@ from scapy.all import *
 from mac_vendor_lookup import MacLookup
 
 IGNORED_MACS = {"ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00"}
+WELL_KNOWN_PORTS = {
+    20: "FTP-Data",
+    21: "FTP",
+    22: "SSH/SFTP",
+    23: "Telnet",
+    25: "SMTP",
+    53: "DNS",
+    80: "HTTP",
+    443: "HTTPS",
+    587: "SMTP (Submission)",
+    8080: "HTTP-Alt",
+}
 
 
 class AnalyzeNetwork:
@@ -13,6 +25,8 @@ class AnalyzeNetwork:
         self.by_ip = {}
         self.by_mac = {}
         self.os = {}
+        self.programs = {}
+
         self.frames = rdpcap(pcap_path)
         for frame in rdpcap(pcap_path):
             if Ether in frame:
@@ -25,24 +39,62 @@ class AnalyzeNetwork:
                 self.upsert(ip=frame[ARP].psrc, mac=frame[ARP].hwsrc)
                 if frame[ARP].op == 2:
                     self.upsert(ip=frame[ARP].pdst, mac=frame[ARP].hwdst)
-        self.resolve_vendors()
 
+        self.resolve_vendors()
         self.resolve_pings()
+        self.resolve_programs()
+
+    def dev_key(self, dev):
+        """unique key for dev dict"""
+        return id(dev)
+
+    def resolve_programs(self):
+        "detect programs that use known ports"
+        for dev in self.devices:
+            self.programs[self.dev_key(dev)] = set()
+
+        for frame in self.frames:
+            if IP not in frame:
+                continue
+
+            src_dev = self.by_ip.get(frame[IP].src)
+            dst_dev = self.by_ip.get(frame[IP].dst)
+
+            if TCP in frame:
+                sport, dport = frame[TCP].sport, frame[TCP].dport
+            elif UDP in frame:
+                sport, dport = frame[UDP].sport, frame[UDP].dport
+            else:
+                continue
+
+            if dport in WELL_KNOWN_PORTS:
+                prog = WELL_KNOWN_PORTS[dport]
+                if src_dev:
+                    self.programs[self.dev_key(src_dev)].add(f"{prog} Client")
+                if dst_dev:
+                    self.programs[self.dev_key(dst_dev)].add(f"{prog} Server")
+
+            if sport in WELL_KNOWN_PORTS:
+                prog = WELL_KNOWN_PORTS[sport]
+                if src_dev:
+                    self.programs[self.dev_key(src_dev)].add(f"{prog} Server")
+                if dst_dev:
+                    self.programs[self.dev_key(dst_dev)].add(f"{prog} Client")
 
     def resolve_pings(self):
         for dev in self.devices:
-            self.os[str(dev)] = {"Windows", "Linux", "MacOS"}
+            self.os[self.dev_key(dev)] = {"Windows", "Linux", "MacOS"}
         for frame in self.frames:
             if ICMP in frame:
-                dev = str(self.by_ip[frame[IP].src])
+                key = self.dev_key(self.by_ip[frame[IP].src])
                 if frame[IP].ttl == 128:
-                    self.os[dev] = {"Windows"}
+                    self.os[key] = {"Windows"}
                 elif frame[IP].ttl == 64:
-                    self.os[dev].discard("Windows")
+                    self.os[key].discard("Windows")
                 if frame[IP].flags.DF == 1:
-                    self.os[dev] = {"Linux"}
+                    self.os[key] = {"Linux"}
                 elif frame[IP].flags.DF == 0:
-                    self.os[dev].discard("Linux")
+                    self.os[key].discard("Linux")
 
     def upsert(self, ip=None, mac=None):
         """
@@ -96,30 +148,51 @@ class AnalyzeNetwork:
         return list(self.by_mac.keys())
 
     def get_info_by_mac(self, mac):
-        """returns a dict with all information about the device with
-        given MAC address"""
         mac = mac.lower()
-        return self.by_mac.get(mac, {"MAC": mac, "IP": "Unknown", "VENDOR": "Unknown"})
+        dev = self.by_mac.get(mac)
+        if not dev:
+            return {
+                "MAC": mac,
+                "IP": "Unknown",
+                "VENDOR": "Unknown",
+                "OS": set(),
+                "PROGRAMS": set(),
+            }
+        return self.format_device_info(dev)
 
     def get_info_by_ip(self, ip):
-        """returns a dict with all information about the device with
-        given IP address"""
-        return self.by_ip.get(ip, {"MAC": "Unknown", "IP": ip, "VENDOR": "Unknown"})
+        dev = self.by_ip.get(ip)
+        if not dev:
+            return {
+                "MAC": "Unknown",
+                "IP": ip,
+                "VENDOR": "Unknown",
+                "OS": set(),
+                "PROGRAMS": set(),
+            }
+        return self.format_device_info(dev)
+
+    def format_device_info(self, dev):
+        k = self.dev_key(dev)
+        return {
+            **dev,
+            "OS": self.os.get(k, set()),
+            "PROGRAMS": self.programs.get(k, set()),
+        }
 
     def get_info(self):
-        """returns a list of dicts with information about every
-        device in the pcap"""
-        return [(dev, self.os[str(dev)]) for dev in self.devices]
+        """Returns a list of dicts with information about every device in the pcap."""
+        return [self.format_device_info(dev) for dev in self.devices]
 
     def guess_os(self, device_info):
-        """returns assumed operating system of a device"""
-        return self.os(str(device_info))
+        return self.os.get(self.dev_key(device_info), set())
 
     def __repr__(self):
         return f"AnalyzeNetwork(devices={len(self.devices)})"
 
     def __str__(self):
         return "\n".join(
-            f"IP: {d['IP']:<15} | MAC: {d['MAC']:<17} | Vendor: {d['VENDOR']} | OS: {self.os[str(d)]}"
+            f"IP: {d['IP']:<15} | MAC: {d['MAC']:<17} | Vendor: {d['VENDOR']} "
+            f"| OS: {self.os.get(self.dev_key(d))} | Programs: {self.programs.get(self.dev_key(d))}"
             for d in self.devices
         )
